@@ -134,7 +134,16 @@ class AirPlayDiscoveryAdvertiser(context: Context) {
             return@Runnable
         }
         if (AirPlayDiscoveryVerification.hasMatchingCandidates(setOf(AIRPLAY, RAOP), candidateTypes)) {
-            finishSelfCheck(verificationGeneration, resolved = false)
+            // Browse listed our services but resolve never finished. That is expected when the
+            // system responder does not answer queries from source port 5353 (seen on Android 6),
+            // which is what macOS sends: ask from :5353 ourselves before trusting NSD with them.
+            val generation = verificationGeneration
+            val instance = registeredNames[AIRPLAY] ?: announced?.first
+            if (instance == null) {
+                finishSelfCheck(generation, resolved = false)
+            } else {
+                probeMdnsOn5353(generation, instance)
+            }
             return@Runnable
         }
         record("mDNS self-check timed out after ${elapsed}ms; not verified: ${missing.joinToString()}")
@@ -567,6 +576,42 @@ class AirPlayDiscoveryAdvertiser(context: Context) {
             record("Matching AirPlay and RAOP browse candidates were visible; keeping NSD registrations after resolve did not complete in ${elapsed}ms")
         }
         stopSelfDiscovery()
+    }
+
+    /**
+     * Sends one question from UDP source port 5353 off the main thread and decides with its
+     * answer: NSD stays when the records on :5353 answer standard mDNS queries, and the built-in
+     * responder takes over when they do not. A probe that cannot run leaves NSD as it was.
+     */
+    private fun probeMdnsOn5353(generation: Long, instanceName: String) {
+        record("mDNS self-check saw the browse candidates but resolved none; probing from :5353 for $instanceName")
+        val startedAtMs = System.currentTimeMillis()
+        Thread({
+            val result = Mdns5353Probe().probe(instanceName, AIRPLAY)
+            val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0)
+            mainHandler.post {
+                if (!running || ownActive || !registrationGeneration.isCurrent(generation)) return@post
+                when (result) {
+                    is Mdns5353Probe.Result.Answered -> {
+                        record("mDNS :5353 probe was answered for $instanceName in ${elapsedMs}ms; keeping NSD registrations")
+                        finishSelfCheck(generation, resolved = false)
+                    }
+                    is Mdns5353Probe.Result.NoAnswer -> {
+                        record("mDNS :5353 probe got no answer for $instanceName in ${elapsedMs}ms; switching to the built-in responder")
+                        if (!startOwnResponder("mDNS :5353 probe got no answer for $instanceName")) {
+                            failDiscovery(AIRPLAY, null, "mDNS :5353 probe got no answer and built-in responder could not start")
+                        }
+                    }
+                    is Mdns5353Probe.Result.Unavailable -> {
+                        record("mDNS :5353 probe could not run (${result.reason}); keeping NSD registrations")
+                        finishSelfCheck(generation, resolved = false)
+                    }
+                }
+            }
+        }, "CastBay-mDNS-5353-probe").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun stopSelfDiscovery() {
