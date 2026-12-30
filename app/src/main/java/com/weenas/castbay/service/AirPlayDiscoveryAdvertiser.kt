@@ -591,6 +591,12 @@ class AirPlayDiscoveryAdvertiser(context: Context) {
             val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0)
             mainHandler.post {
                 if (!running || ownActive || !registrationGeneration.isCurrent(generation)) return@post
+                // Resolve can still finish while the probe is out; both resolved means the
+                // self-check passed, and its NSD records must not be replaced afterwards.
+                if (verifiedTypes.size == 2) {
+                    record("mDNS :5353 probe finished after the self-check passed; keeping NSD registrations")
+                    return@post
+                }
                 when (result) {
                     is Mdns5353Probe.Result.Answered -> {
                         record("mDNS :5353 probe was answered for $instanceName in ${elapsedMs}ms; keeping NSD registrations")

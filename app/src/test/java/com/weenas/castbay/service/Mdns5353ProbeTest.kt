@@ -93,6 +93,18 @@ class Mdns5353ProbeTest {
         assertFalse(Mdns5353Packets.mentions(out.toByteArray(), fullName))
     }
 
+    @Test
+    fun `a goodbye record with zero lifetime does not count`() {
+        // The zone's TTL 0 announcement is what is sent when the responder stops.
+        assertFalse(Mdns5353Packets.mentions(zone.announcement(0), fullName))
+        val bye = header(flags = 0x8400, qd = 0, an = 1) +
+            rr(encodeName("_airplay._tcp.local"), type = 12, cls = 1, data = encodeName(fullName), ttl = 0)
+        assertFalse(Mdns5353Packets.mentions(bye, fullName))
+        val hello = header(flags = 0x8400, qd = 0, an = 1) +
+            rr(encodeName("_airplay._tcp.local"), type = 12, cls = 1, data = encodeName(fullName), ttl = 120)
+        assertTrue(Mdns5353Packets.mentions(hello, fullName))
+    }
+
     // ---- hostile input: anything can arrive on a multicast socket
 
     @Test

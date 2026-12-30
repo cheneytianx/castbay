@@ -12,7 +12,8 @@ import java.util.Locale
 
 /**
  * Asks the local network the way macOS's mDNSResponder (and other standard mDNS browsers) do:
- * a plain PTR question sent from UDP source port 5353.
+ * a plain PTR question sent from UDP source port 5353, re-sent every 500 ms inside the wait so a
+ * single lost multicast packet on Wi-Fi does not read as "nothing answers".
  *
  * Android's NsdManager on some old TVs answers only queries from an ephemeral source port, so a
  * service it registered can be browsed by NsdManager itself yet stays invisible to macOS. When
@@ -26,10 +27,13 @@ internal class Mdns5353Probe(private val timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
         /** A response named our service: what is published on :5353 answers standard queries. */
         data object Answered : Result
 
-        /** The query went out, but nothing naming our service came back within [timeoutMs]. */
+        /** Queries went out, but nothing naming our service came back within [timeoutMs]. */
         data object NoAnswer : Result
 
-        /** The probe could not run (for example :5353 could not be bound); it proves nothing. */
+        /**
+         * The probe could not run (for example :5353 could not be bound, no interface joined, or
+         * the socket failed while receiving); it says nothing about what is on :5353.
+         */
         data class Unavailable(val reason: String) : Result
     }
 
@@ -42,7 +46,7 @@ internal class Mdns5353Probe(private val timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
                 timeToLive = 255
             }
         } catch (error: Exception) {
-            return Result.Unavailable(error.message ?: error.javaClass.simpleName)
+            return Result.Unavailable("bind :$PORT failed: ${error.message ?: error.javaClass.simpleName}")
         }
         try {
             val nics = interfaces()
@@ -51,37 +55,53 @@ internal class Mdns5353Probe(private val timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
             }
             if (joined == 0) return Result.Unavailable("no multicast interface")
             val query = Mdns5353Packets.query(serviceType)
-            val sent = nics.count { nic ->
-                runCatching {
-                    socket.networkInterface = nic
-                    socket.send(DatagramPacket(query, query.size, GROUP, PORT))
-                    true
-                }.getOrDefault(false)
-            }
-            if (sent == 0) return Result.Unavailable("could not send the query")
-
-            val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000
             val buffer = ByteArray(9000)
+            val startNs = System.nanoTime()
+            val deadlineNs = startNs + timeoutMs * 1_000_000
+            var sends = 0
             while (true) {
-                val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000
-                if (remainingMs <= 0) return Result.NoAnswer
-                socket.soTimeout = remainingMs.coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
+                val now = System.nanoTime()
+                val nextSendNs = startNs + sends * RESEND_INTERVAL_MS * 1_000_000
+                if (now >= nextSendNs && now < deadlineNs) {
+                    val delivered = sendQuery(socket, nics, query)
+                    if (!delivered && sends == 0) return Result.Unavailable("could not send the query")
+                    sends++
+                    continue
+                }
+                if (now >= deadlineNs) {
+                    return if (sends == 0) Result.Unavailable("could not send the query") else Result.NoAnswer
+                }
+                val waitUntilNs = minOf(deadlineNs, startNs + sends * RESEND_INTERVAL_MS * 1_000_000)
+                socket.soTimeout = ((waitUntilNs - now + 999_999) / 1_000_000)
+                    .coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
                 val packet = DatagramPacket(buffer, buffer.size)
                 try {
                     socket.receive(packet)
                 } catch (_: SocketTimeoutException) {
-                    return Result.NoAnswer
+                    continue
+                } catch (error: Exception) {
+                    return Result.Unavailable(error.message ?: error.javaClass.simpleName)
                 }
                 if (Mdns5353Packets.mentions(packet.data.copyOf(packet.length), expectedFullName)) {
                     return Result.Answered
                 }
             }
         } catch (error: Exception) {
-            return Result.NoAnswer
+            return Result.Unavailable(error.message ?: error.javaClass.simpleName)
         } finally {
             runCatching { socket.close() }
         }
     }
+
+    /** Sends [query] once on every interface; true when at least one send went out. */
+    private fun sendQuery(socket: MulticastSocket, nics: List<NetworkInterface>, query: ByteArray): Boolean =
+        nics.count { nic ->
+            runCatching {
+                socket.networkInterface = nic
+                socket.send(DatagramPacket(query, query.size, GROUP, PORT))
+                true
+            }.getOrDefault(false)
+        } > 0
 
     /** Every up, non-loopback IPv4 interface, as [MdnsResponder] announces on. */
     private fun interfaces(): List<NetworkInterface> = runCatching {
@@ -94,6 +114,7 @@ internal class Mdns5353Probe(private val timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
     companion object {
         const val PORT = 5353
         const val DEFAULT_TIMEOUT_MS = 1_500L
+        private const val RESEND_INTERVAL_MS = 500L
         private val GROUP: InetAddress = InetAddress.getByName("224.0.0.251")
     }
 }
@@ -127,7 +148,8 @@ internal object Mdns5353Packets {
     /**
      * True when [response] is a DNS response that names [expectedFullName]: a PTR record pointing
      * at it, or its own SRV/TXT records (normally in the additional section). Records for other
-     * receivers on the same network, and our own looped-back query, do not match.
+     * receivers on the same network, our own looped-back query, and goodbye records (TTL 0) do
+     * not match.
      */
     fun mentions(response: ByteArray, expectedFullName: String): Boolean {
         if (response.size < 12) return false
@@ -145,11 +167,12 @@ internal object Mdns5353Packets {
             if (afterOwner + 10 > response.size) return false
             val type = u16(response, afterOwner)
             val cls = u16(response, afterOwner + 2)
+            val ttl = u32(response, afterOwner + 4)
             val length = u16(response, afterOwner + 8)
             val dataStart = afterOwner + 10
             val end = dataStart + length
             if (end > response.size) return false
-            if ((cls and CACHE_FLUSH_MASK.inv()) == CLASS_IN) {
+            if (ttl != 0 && (cls and CACHE_FLUSH_MASK.inv()) == CLASS_IN) {
                 when {
                     type == TYPE_PTR -> {
                         val target = readName(response, dataStart)?.first
@@ -211,4 +234,8 @@ internal object Mdns5353Packets {
 
     private fun u16(data: ByteArray, at: Int) =
         ((data[at].toInt() and 0xFF) shl 8) or (data[at + 1].toInt() and 0xFF)
+
+    private fun u32(data: ByteArray, at: Int) =
+        ((data[at].toInt() and 0xFF) shl 24) or ((data[at + 1].toInt() and 0xFF) shl 16) or
+            ((data[at + 2].toInt() and 0xFF) shl 8) or (data[at + 3].toInt() and 0xFF)
 }
